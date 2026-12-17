@@ -4,7 +4,6 @@ import (
 	"os"
 
 	contractspackages "github.com/goravel/framework/contracts/packages"
-	contractsmodify "github.com/goravel/framework/contracts/packages/modify"
 	"github.com/goravel/framework/packages"
 	"github.com/goravel/framework/packages/match"
 	"github.com/goravel/framework/packages/modify"
@@ -16,10 +15,10 @@ import (
 func main() {
 	setup := packages.Setup(os.Args)
 
-	setup.Install(installActions(setup)...).Uninstall(uninstallActions(setup)...).Execute()
+	setupActions(setup).Execute()
 }
 
-func installActions(setup contractspackages.Setup) []contractsmodify.Apply {
+func setupActions(setup contractspackages.Setup) contractspackages.Setup {
 	stubs := Stubs{}
 	kafkaConfig := `map[string]any{
         "brokers":         config.Env("KAFKA_BROKERS", "localhost:9092"),
@@ -61,7 +60,7 @@ KAFKA_SASL_USERNAME=
 KAFKA_SASL_PASSWORD=
 `
 
-	return []contractsmodify.Apply{
+	return setup.Install(
 		// Add kafka service provider to app.go if not using bootstrap setup
 		modify.When(func(_ map[string]any) bool {
 			return !env.IsBootstrapSetup()
@@ -92,23 +91,7 @@ KAFKA_SASL_PASSWORD=
 		// Add configurations to the .env and .env.example files
 		modify.WhenFileNotContains(envPath, "KAFKA_BROKERS", modify.File(envPath).Append(envContent)),
 		modify.WhenFileNotContains(envExamplePath, "KAFKA_BROKERS", modify.File(envExamplePath).Append(envContent)),
-	}
-}
-
-func uninstallActions(setup contractspackages.Setup) []contractsmodify.Apply {
-	stubs := Stubs{}
-	appConfigPath := path.Config("app.go")
-	kafkaConfigPath := path.Config("kafka.go")
-	queueConfigPath := path.Config("queue.go")
-	kafkaServiceProvider := "&kafka.ServiceProvider{}"
-	moduleImport := setup.Paths().Module().Import()
-	configPackage := setup.Paths().Config().Package()
-	facadesImport := setup.Paths().Facades().Import()
-	facadesPackage := setup.Paths().Facades().Package()
-	queueContract := "github.com/goravel/framework/contracts/queue"
-	kafkaFacades := "github.com/goravel/kafka/facades"
-
-	return []contractsmodify.Apply{
+	).Uninstall(
 		// Remove kafka service provider from app.go if not using bootstrap setup
 		modify.When(func(_ map[string]any) bool {
 			return !env.IsBootstrapSetup()
@@ -141,5 +124,5 @@ func uninstallActions(setup contractspackages.Setup) []contractsmodify.Apply {
 			}
 			return content == stubs.Config(configPackage, facadesImport, facadesPackage)
 		}, modify.File(kafkaConfigPath).Remove()),
-	}
+	)
 }
