@@ -7,27 +7,13 @@ import (
 	"github.com/goravel/framework/packages/match"
 	"github.com/goravel/framework/packages/modify"
 	"github.com/goravel/framework/support/env"
-	"github.com/goravel/framework/support/file"
 	"github.com/goravel/framework/support/path"
-	supportstubs "github.com/goravel/framework/support/stubs"
 )
 
 func main() {
 	setup := packages.Setup(os.Args)
-	kafkaConfig := `map[string]any{
-        "default": map[string]any{
-            "brokers":     config.Env("KAFKA_BROKERS", "localhost:9092"),
-            "client_id":   config.Env("KAFKA_CLIENT_ID", ""),
-            "instance_id": config.Env("KAFKA_INSTANCE_ID", ""),
-            "compression": config.Env("KAFKA_COMPRESSION", ""),
-            "session_timeout": config.Env("KAFKA_SESSION_TIMEOUT", 0),
-            "sasl": map[string]any{
-                "mechanism": config.Env("KAFKA_SASL_MECHANISM", ""),
-                "username":  config.Env("KAFKA_SASL_USERNAME", ""),
-                "password":  config.Env("KAFKA_SASL_PASSWORD", ""),
-            },
-        },
-    }`
+
+	stubs := Stubs{}
 	queueConfig := `map[string]any{
         "driver": "custom",
         "connection": "default",
@@ -70,11 +56,7 @@ KAFKA_SASL_PASSWORD=
 		}, modify.RegisterProvider(moduleImport, kafkaServiceProvider)),
 
 		// Create config/kafka.go if not exists
-		modify.WhenFileNotExists(kafkaConfigPath, modify.File(kafkaConfigPath).Overwrite(supportstubs.DatabaseConfig(configPackage, facadesImport, facadesPackage))),
-
-		// Add kafka configuration to kafka.go
-		modify.GoFile(kafkaConfigPath).
-			Find(match.Config("kafka")).Modify(modify.AddConfig("kafka", kafkaConfig, "// Kafka connections")),
+		modify.WhenFileNotExists(kafkaConfigPath, modify.File(kafkaConfigPath).Overwrite(stubs.Config(configPackage, facadesImport, facadesPackage))),
 
 		// Add kafka queue configuration to queue.go if queue config file exists
 		modify.WhenFileExists(queueConfigPath,
@@ -108,17 +90,7 @@ KAFKA_SASL_PASSWORD=
 				Find(match.Imports()).Modify(modify.RemoveImport(queueContract), modify.RemoveImport(kafkaFacades, "kafkafacades")),
 		),
 
-		// Remove kafka configuration from kafka.go
-		modify.GoFile(kafkaConfigPath).
-			Find(match.Config("kafka")).Modify(modify.RemoveConfig("kafka")),
-
-		// Remove config/kafka.go if it matches the default template
-		modify.When(func(_ map[string]any) bool {
-			content, err := file.GetContent(kafkaConfigPath)
-			if err != nil {
-				return false
-			}
-			return content == supportstubs.DatabaseConfig(configPackage, facadesImport, facadesPackage)
-		}, modify.File(kafkaConfigPath).Remove()),
+		// Remove config/kafka.go
+		modify.File(kafkaConfigPath).Remove(),
 	).Execute()
 }
