@@ -3,7 +3,6 @@ package main
 import (
 	"os"
 
-	contractspackages "github.com/goravel/framework/contracts/packages"
 	"github.com/goravel/framework/packages"
 	"github.com/goravel/framework/packages/match"
 	"github.com/goravel/framework/packages/modify"
@@ -15,10 +14,6 @@ import (
 func main() {
 	setup := packages.Setup(os.Args)
 
-	setupActions(setup).Execute()
-}
-
-func setupActions(setup contractspackages.Setup) contractspackages.Setup {
 	stubs := Stubs{}
 	kafkaConfig := `map[string]any{
         "brokers":         config.Env("KAFKA_BROKERS", "localhost:9092"),
@@ -60,7 +55,7 @@ KAFKA_SASL_USERNAME=
 KAFKA_SASL_PASSWORD=
 `
 
-	return setup.Install(
+	setup.Install(
 		// Add kafka service provider to app.go if not using bootstrap setup
 		modify.When(func(_ map[string]any) bool {
 			return !env.IsBootstrapSetup()
@@ -124,5 +119,5 @@ KAFKA_SASL_PASSWORD=
 			}
 			return content == stubs.Config(configPackage, facadesImport, facadesPackage)
 		}, modify.File(kafkaConfigPath).Remove()),
-	)
+	).Execute()
 }

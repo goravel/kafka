@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/goravel/framework/packages"
 	"github.com/goravel/framework/support"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -40,13 +39,25 @@ func readFile(t *testing.T, path string) string {
 func runInstall(t *testing.T) {
 	t.Helper()
 
-	setupActions(packages.Setup([]string{"install", "--main-path=goravel"})).Execute()
+	runSetup(t, "install")
 }
 
 func runUninstall(t *testing.T) {
 	t.Helper()
 
-	setupActions(packages.Setup([]string{"uninstall", "--main-path=goravel"})).Execute()
+	runSetup(t, "uninstall")
+}
+
+func runSetup(t *testing.T, command string) {
+	t.Helper()
+
+	originalArgs := os.Args
+	os.Args = []string{"setup", command, "--main-path=goravel"}
+	defer func() {
+		os.Args = originalArgs
+	}()
+
+	main()
 }
 
 func writeBootstrapApp(t *testing.T, root string) {
