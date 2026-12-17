@@ -3,29 +3,34 @@ package main
 import (
 	"os"
 
+	contractspackages "github.com/goravel/framework/contracts/packages"
+	contractsmodify "github.com/goravel/framework/contracts/packages/modify"
 	"github.com/goravel/framework/packages"
 	"github.com/goravel/framework/packages/match"
 	"github.com/goravel/framework/packages/modify"
 	"github.com/goravel/framework/support/env"
 	"github.com/goravel/framework/support/file"
 	"github.com/goravel/framework/support/path"
-	supportstubs "github.com/goravel/framework/support/stubs"
 )
 
 func main() {
 	setup := packages.Setup(os.Args)
+
+	setup.Install(installActions(setup)...).Uninstall(uninstallActions(setup)...).Execute()
+}
+
+func installActions(setup contractspackages.Setup) []contractsmodify.Apply {
+	stubs := Stubs{}
 	kafkaConfig := `map[string]any{
-        "default": map[string]any{
-            "brokers":     config.Env("KAFKA_BROKERS", "localhost:9092"),
-            "client_id":   config.Env("KAFKA_CLIENT_ID", ""),
-            "instance_id": config.Env("KAFKA_INSTANCE_ID", ""),
-            "compression": config.Env("KAFKA_COMPRESSION", ""),
-            "session_timeout": config.Env("KAFKA_SESSION_TIMEOUT", 0),
-            "sasl": map[string]any{
-                "mechanism": config.Env("KAFKA_SASL_MECHANISM", ""),
-                "username":  config.Env("KAFKA_SASL_USERNAME", ""),
-                "password":  config.Env("KAFKA_SASL_PASSWORD", ""),
-            },
+        "brokers":         config.Env("KAFKA_BROKERS", "localhost:9092"),
+        "client_id":       config.Env("KAFKA_CLIENT_ID", ""),
+        "instance_id":     config.Env("KAFKA_INSTANCE_ID", ""),
+        "compression":     config.Env("KAFKA_COMPRESSION", ""),
+        "session_timeout": config.Env("KAFKA_SESSION_TIMEOUT", 0),
+        "sasl": map[string]any{
+            "mechanism": config.Env("KAFKA_SASL_MECHANISM", ""),
+            "username":  config.Env("KAFKA_SASL_USERNAME", ""),
+            "password":  config.Env("KAFKA_SASL_PASSWORD", ""),
         },
     }`
 	queueConfig := `map[string]any{
@@ -56,7 +61,7 @@ KAFKA_SASL_USERNAME=
 KAFKA_SASL_PASSWORD=
 `
 
-	setup.Install(
+	return []contractsmodify.Apply{
 		// Add kafka service provider to app.go if not using bootstrap setup
 		modify.When(func(_ map[string]any) bool {
 			return !env.IsBootstrapSetup()
@@ -70,11 +75,11 @@ KAFKA_SASL_PASSWORD=
 		}, modify.RegisterProvider(moduleImport, kafkaServiceProvider)),
 
 		// Create config/kafka.go if not exists
-		modify.WhenFileNotExists(kafkaConfigPath, modify.File(kafkaConfigPath).Overwrite(supportstubs.DatabaseConfig(configPackage, facadesImport, facadesPackage))),
+		modify.WhenFileNotExists(kafkaConfigPath, modify.File(kafkaConfigPath).Overwrite(stubs.Config(configPackage, facadesImport, facadesPackage))),
 
 		// Add kafka configuration to kafka.go
 		modify.GoFile(kafkaConfigPath).
-			Find(match.Config("kafka")).Modify(modify.AddConfig("kafka", kafkaConfig, "// Kafka connections")),
+			Find(match.Config("kafka")).Modify(modify.AddConfig("default", kafkaConfig, "// Kafka connections")),
 
 		// Add kafka queue configuration to queue.go if queue config file exists
 		modify.WhenFileExists(queueConfigPath,
@@ -87,7 +92,23 @@ KAFKA_SASL_PASSWORD=
 		// Add configurations to the .env and .env.example files
 		modify.WhenFileNotContains(envPath, "KAFKA_BROKERS", modify.File(envPath).Append(envContent)),
 		modify.WhenFileNotContains(envExamplePath, "KAFKA_BROKERS", modify.File(envExamplePath).Append(envContent)),
-	).Uninstall(
+	}
+}
+
+func uninstallActions(setup contractspackages.Setup) []contractsmodify.Apply {
+	stubs := Stubs{}
+	appConfigPath := path.Config("app.go")
+	kafkaConfigPath := path.Config("kafka.go")
+	queueConfigPath := path.Config("queue.go")
+	kafkaServiceProvider := "&kafka.ServiceProvider{}"
+	moduleImport := setup.Paths().Module().Import()
+	configPackage := setup.Paths().Config().Package()
+	facadesImport := setup.Paths().Facades().Import()
+	facadesPackage := setup.Paths().Facades().Package()
+	queueContract := "github.com/goravel/framework/contracts/queue"
+	kafkaFacades := "github.com/goravel/kafka/facades"
+
+	return []contractsmodify.Apply{
 		// Remove kafka service provider from app.go if not using bootstrap setup
 		modify.When(func(_ map[string]any) bool {
 			return !env.IsBootstrapSetup()
@@ -110,7 +131,7 @@ KAFKA_SASL_PASSWORD=
 
 		// Remove kafka configuration from kafka.go
 		modify.GoFile(kafkaConfigPath).
-			Find(match.Config("kafka")).Modify(modify.RemoveConfig("kafka")),
+			Find(match.Config("kafka")).Modify(modify.RemoveConfig("default")),
 
 		// Remove config/kafka.go if it matches the default template
 		modify.When(func(_ map[string]any) bool {
@@ -118,7 +139,7 @@ KAFKA_SASL_PASSWORD=
 			if err != nil {
 				return false
 			}
-			return content == supportstubs.DatabaseConfig(configPackage, facadesImport, facadesPackage)
+			return content == stubs.Config(configPackage, facadesImport, facadesPackage)
 		}, modify.File(kafkaConfigPath).Remove()),
-	).Execute()
+	}
 }
