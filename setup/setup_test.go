@@ -143,7 +143,7 @@ func init() {
 
 	runInstall(t)
 	assert.FileExists(t, kafkaConfigPath)
-	assert.Contains(t, readFile(t, kafkaConfigPath), `"default": map[string]any{`)
+	assert.Equal(t, custom, readFile(t, kafkaConfigPath))
 
 	runUninstall(t)
 	assert.NoFileExists(t, kafkaConfigPath)

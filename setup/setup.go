@@ -55,12 +55,6 @@ KAFKA_SASL_PASSWORD=
 			return env.IsBootstrapSetup()
 		}, modify.RegisterProvider(moduleImport, kafkaServiceProvider)),
 
-		// Add kafka configuration to existing kafka.go
-		modify.WhenFileExists(kafkaConfigPath,
-			modify.GoFile(kafkaConfigPath).
-				Find(match.Config("kafka")).Modify(modify.AddConfig("default", stubs.DefaultConfig(), "// Kafka connections")),
-		),
-
 		// Create config/kafka.go if not exists
 		modify.WhenFileNotExists(kafkaConfigPath, modify.File(kafkaConfigPath).Overwrite(stubs.Config(configPackage, facadesImport, facadesPackage))),
 
