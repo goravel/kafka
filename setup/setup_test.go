@@ -5,8 +5,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/goravel/framework/packages"
-	"github.com/goravel/framework/packages/options"
 	"github.com/goravel/framework/support"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -41,19 +39,25 @@ func readFile(t *testing.T, path string) string {
 func runInstall(t *testing.T) {
 	t.Helper()
 
-	setup := packages.Setup([]string{"install", "--main-path=goravel"})
-	for _, action := range installActions(setup) {
-		require.NoError(t, action.Apply(options.Facade(""), options.Driver(""), options.Force(false)))
-	}
+	runSetup(t, "install")
 }
 
 func runUninstall(t *testing.T) {
 	t.Helper()
 
-	setup := packages.Setup([]string{"uninstall", "--main-path=goravel"})
-	for _, action := range uninstallActions(setup) {
-		require.NoError(t, action.Apply(options.Facade(""), options.Driver(""), options.Force(false)))
-	}
+	runSetup(t, "uninstall")
+}
+
+func runSetup(t *testing.T, command string) {
+	t.Helper()
+
+	originalArgs := os.Args
+	os.Args = []string{"setup", command, "--main-path=goravel"}
+	defer func() {
+		os.Args = originalArgs
+	}()
+
+	main()
 }
 
 func writeBootstrapApp(t *testing.T, root string) {
@@ -117,7 +121,7 @@ func TestInstallAndUninstall_BootstrapSetup(t *testing.T) {
 	assert.Contains(t, queue, `"default": "sync",`)
 }
 
-func TestInstallAndUninstall_CustomKafkaConfig(t *testing.T) {
+func TestUninstall_KeepsCustomKafkaConfig(t *testing.T) {
 	root := setupProject(t)
 	writeBootstrapApp(t, root)
 
@@ -142,5 +146,8 @@ func init() {
 	assert.Contains(t, readFile(t, kafkaConfigPath), `"default": map[string]any{`)
 
 	runUninstall(t)
-	assert.NoFileExists(t, kafkaConfigPath)
+	assert.FileExists(t, kafkaConfigPath)
+	uninstalled := readFile(t, kafkaConfigPath)
+	assert.NotContains(t, uninstalled, `"default": map[string]any{`)
+	assert.Contains(t, uninstalled, `"custom": map[string]any{`)
 }
