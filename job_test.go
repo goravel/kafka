@@ -1,133 +1,98 @@
 package kafka
 
 import (
-	"context"
-	"fmt"
+	"slices"
 	"testing"
-	"time"
 
 	contractsqueue "github.com/goravel/framework/contracts/queue"
 	"github.com/goravel/framework/foundation/json"
-	mocksconfig "github.com/goravel/framework/mocks/config"
-	mocksqueue "github.com/goravel/framework/mocks/queue"
 	"github.com/goravel/framework/queue/utils"
-	"github.com/goravel/framework/support/env"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/suite"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-type ReservedJobTestSuite struct {
-	suite.Suite
-	ctx           context.Context
-	client        *kgo.Client
-	mockJobStorer *mocksqueue.JobStorer
-	docker        *Docker
-	topic         string
-}
-
-func TestReservedJobTestSuite(t *testing.T) {
-	if env.IsWindows() {
-		t.Skip("Skipping tests of using docker")
+func TestAttemptsFromRecord(t *testing.T) {
+	tests := []struct {
+		name    string
+		headers []kgo.RecordHeader
+		want    int
+	}{
+		{name: "no header returns 1", headers: nil, want: 1},
+		{
+			name:    "header 1 returns 2",
+			headers: []kgo.RecordHeader{{Key: attemptsHeaderKey, Value: []byte("1")}},
+			want:    2,
+		},
+		{
+			name:    "invalid header returns 1",
+			headers: []kgo.RecordHeader{{Key: attemptsHeaderKey, Value: []byte("invalid")}},
+			want:    1,
+		},
+		{
+			name:    "negative header returns 1",
+			headers: []kgo.RecordHeader{{Key: attemptsHeaderKey, Value: []byte("-1")}},
+			want:    1,
+		},
 	}
 
-	suite.Run(t, &ReservedJobTestSuite{})
-}
-
-func (s *ReservedJobTestSuite) SetupSuite() {
-	mockConfig := mocksconfig.NewConfig(s.T())
-	docker := initDocker(mockConfig)
-
-	brokers := fmt.Sprintf("%s:%d", docker.host, docker.port)
-	client, err := kgo.NewClient(
-		kgo.SeedBrokers(brokers),
-		kgo.ConsumerGroup("test-reserved-job-group"),
-		kgo.ConsumeTopics("test-reserved-job-topic"),
-		kgo.DisableAutoCommit(),
-		kgo.AllowAutoTopicCreation(),
-	)
-	s.Require().NoError(err)
-
-	s.ctx = context.Background()
-	s.client = client
-	s.docker = docker
-	s.mockJobStorer = mocksqueue.NewJobStorer(s.T())
-	s.topic = "test-reserved-job-topic"
-}
-
-func (s *ReservedJobTestSuite) TearDownSuite() {
-	if s.client != nil {
-		s.client.Close()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, attemptsFromRecord(&kgo.Record{Headers: tt.headers}))
+		})
 	}
-	s.NoError(s.docker.Shutdown())
 }
 
-func (s *ReservedJobTestSuite) SetupTest() {
-	producers.Clear()
-}
-
-func (s *ReservedJobTestSuite) TestNewReservedJob() {
-	task := contractsqueue.Task{
-		UUID: "865111de-ff50-4652-9733-72fea655f836",
-		ChainJob: contractsqueue.ChainJob{
-			Job: &MockJob{},
-			Args: []contractsqueue.Arg{
-				{Type: "[]string", Value: []string{"test", "test2", "test3"}},
+func TestRecordHeaders(t *testing.T) {
+	tests := []struct {
+		name     string
+		headers  []kgo.RecordHeader
+		attempts int
+		want     []kgo.RecordHeader
+	}{
+		{
+			name:     "replaces existing attempts header",
+			headers:  []kgo.RecordHeader{{Key: attemptsHeaderKey, Value: []byte("1")}},
+			attempts: 2,
+			want:     []kgo.RecordHeader{{Key: attemptsHeaderKey, Value: []byte("2")}},
+		},
+		{
+			name:     "removes delay header",
+			headers:  []kgo.RecordHeader{{Key: delayHeaderKey, Value: []byte("100")}},
+			attempts: 1,
+			want:     []kgo.RecordHeader{{Key: attemptsHeaderKey, Value: []byte("1")}},
+		},
+		{
+			name:     "keeps custom header",
+			headers:  []kgo.RecordHeader{{Key: "X-Custom", Value: []byte("value")}},
+			attempts: 3,
+			want: []kgo.RecordHeader{
+				{Key: "X-Custom", Value: []byte("value")},
+				{Key: attemptsHeaderKey, Value: []byte("3")},
 			},
 		},
 	}
-	payload, err := utils.TaskToJson(task, json.New())
-	s.Require().NoError(err)
 
-	record := &kgo.Record{
-		Topic: s.topic,
-		Value: []byte(payload),
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := recordHeaders(&kgo.Record{Headers: tt.headers}, tt.attempts)
+			assert.Equal(t, tt.want, got)
+		})
 	}
-
-	s.mockJobStorer.EXPECT().Get("mock").Return(&MockJob{}, nil).Once()
-
-	reservedJob, err := NewReservedJob(s.client, record, s.mockJobStorer, json.New())
-	s.NoError(err)
-	s.NotNil(reservedJob)
-	s.Equal(s.client, reservedJob.client)
-	s.Equal(record, reservedJob.record)
-	s.Equal("865111de-ff50-4652-9733-72fea655f836", reservedJob.task.UUID)
-	s.Equal("mock", reservedJob.task.Job.Signature())
 }
 
-func (s *ReservedJobTestSuite) TestDelete() {
-	task := contractsqueue.Task{
-		UUID: "delete-test",
-		ChainJob: contractsqueue.ChainJob{
-			Job: &MockJob{},
-		},
+func TestRecordHeaders_DoesNotMutateInput(t *testing.T) {
+	headers := []kgo.RecordHeader{
+		{Key: attemptsHeaderKey, Value: []byte("1")},
+		{Key: delayHeaderKey, Value: []byte("100")},
 	}
-	payload, err := utils.TaskToJson(task, json.New())
-	s.Require().NoError(err)
+	original := slices.Clone(headers)
 
-	record := &kgo.Record{
-		Topic: s.topic,
-		Value: []byte(payload),
-	}
-	s.Require().NoError(s.client.ProduceSync(s.ctx, record).FirstErr())
+	recordHeaders(&kgo.Record{Headers: headers}, 2)
 
-	time.Sleep(1 * time.Second)
-	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
-	defer cancel()
-	fetches := s.client.PollRecords(ctx, 1)
-	records := fetches.Records()
-	s.Require().NotEmpty(records)
-
-	s.mockJobStorer.EXPECT().Get("mock").Return(&MockJob{}, nil).Once()
-
-	reservedJob, err := NewReservedJob(s.client, records[0], s.mockJobStorer, json.New())
-	s.NoError(err)
-
-	err = reservedJob.Delete()
-	s.NoError(err)
+	assert.Equal(t, original, headers)
 }
 
-func (s *ReservedJobTestSuite) TestTask() {
+func TestReservedJob_Task(t *testing.T) {
 	task := contractsqueue.Task{
 		UUID: "task-test",
 		ChainJob: contractsqueue.ChainJob{
@@ -135,24 +100,11 @@ func (s *ReservedJobTestSuite) TestTask() {
 			Args: []contractsqueue.Arg{{Type: "string", Value: "hello"}},
 		},
 	}
-	payload, err := utils.TaskToJson(task, json.New())
-	s.Require().NoError(err)
 
-	record := &kgo.Record{
-		Topic: s.topic,
-		Value: []byte(payload),
-	}
+	reservedJob := newReservedJob(&kgo.Record{}, task, 1, nil, nil, "default", nil)
 
-	s.mockJobStorer.EXPECT().Get("mock").Return(&MockJob{}, nil).Once()
-
-	reservedJob, err := NewReservedJob(s.client, record, s.mockJobStorer, json.New())
-	s.NoError(err)
-
-	result := reservedJob.Task()
-	s.Equal("task-test", result.UUID)
-	s.Equal("mock", result.Job.Signature())
-	s.Len(result.Args, 1)
-	s.Equal("string", result.Args[0].Type)
+	assert.Equal(t, 1, reservedJob.Attempts())
+	assert.Equal(t, task, reservedJob.Task())
 }
 
 func TestTaskToJson(t *testing.T) {

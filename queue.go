@@ -33,9 +33,20 @@ type Queue struct {
 	consumers sync.Map // map[string]*consumerState
 }
 
+type topicPartition struct {
+	topic     string
+	partition int32
+}
+
 type consumerState struct {
 	client   *kgo.Client
 	migrator *delayMigrator
+	groupID  string
+
+	pollMu   sync.Mutex
+	stateMu  sync.Mutex
+	pending  map[topicPartition][]*kgo.Record
+	inFlight map[topicPartition]bool
 }
 
 func NewQueue(ctx context.Context, config config.Config, queue contractsqueue.Queue, json contractsfoundation.Json, connection string) (*Queue, error) {
@@ -114,12 +125,20 @@ func (q *Queue) Receive(ctx context.Context, queue string, count int) ([]contrac
 
 	cs.migrator.start()
 
+	cs.pollMu.Lock()
+	defer cs.pollMu.Unlock()
+
+	jobs, err := q.receivePending(ctx, cs, queue, count)
+	if err != nil || len(jobs) > 0 {
+		return jobs, err
+	}
+
 	fetches := cs.client.PollRecords(ctx, count)
 	cs.client.AllowRebalance()
 
-	for _, err := range fetches.Errors() {
-		if !errors.Is(err.Err, context.DeadlineExceeded) && !errors.Is(err.Err, context.Canceled) {
-			return nil, err.Err
+	for _, fetchErr := range fetches.Errors() {
+		if !errors.Is(fetchErr.Err, context.DeadlineExceeded) && !errors.Is(fetchErr.Err, context.Canceled) {
+			return nil, fetchErr.Err
 		}
 	}
 
@@ -128,20 +147,107 @@ func (q *Queue) Receive(ctx context.Context, queue string, count int) ([]contrac
 		return nil, nil
 	}
 
-	jobs := make([]contractsqueue.ReservedJob, 0, len(records))
+	jobs = make([]contractsqueue.ReservedJob, 0, len(records))
 	for _, record := range records {
-		rj, err := NewReservedJob(cs.client, record, q.jobStorer, q.json)
-		if err != nil {
-			q.sendToDLQ(ctx, record, err)
-			if commitErr := cs.client.CommitRecords(ctx, record); commitErr != nil {
-				color.Warningf("Failed to commit skipped record: %s\n", commitErr)
-			}
+		tp := topicPartition{topic: record.Topic, partition: record.Partition}
+		if !cs.tryAcquire(tp) {
+			cs.addPending(tp, record)
 			continue
 		}
+
+		rj, err := q.reserveRecord(ctx, cs, queue, record)
+		if err != nil {
+			cs.requeue(tp, record)
+			q.releaseReserved(cs, jobs)
+			return nil, err
+		}
+		if rj == nil {
+			cs.releasePartition(tp)
+			continue
+		}
+
 		jobs = append(jobs, rj)
 	}
 
 	return jobs, nil
+}
+
+func (q *Queue) receivePending(ctx context.Context, cs *consumerState, queue string, count int) ([]contractsqueue.ReservedJob, error) {
+	jobs := make([]contractsqueue.ReservedJob, 0, count)
+
+	for len(jobs) < count {
+		tp, record, ok := cs.nextPending()
+		if !ok {
+			break
+		}
+
+		rj, err := q.reserveRecord(ctx, cs, queue, record)
+		if err != nil {
+			q.releaseReserved(cs, jobs)
+			return nil, err
+		}
+
+		cs.removePending(tp)
+		if rj == nil {
+			cs.releasePartition(tp)
+			continue
+		}
+
+		cs.stateMu.Lock()
+		cs.inFlight[tp] = true
+		cs.client.PauseFetchPartitions(map[string][]int32{tp.topic: {tp.partition}})
+		cs.stateMu.Unlock()
+
+		jobs = append(jobs, rj)
+	}
+
+	return jobs, nil
+}
+
+func (q *Queue) reserveRecord(ctx context.Context, cs *consumerState, queue string, record *kgo.Record) (contractsqueue.ReservedJob, error) {
+	task, err := utils.JsonToTask(string(record.Value), q.jobStorer, q.json)
+	if err != nil {
+		q.sendToDLQ(ctx, record, err)
+		if commitErr := commitOffset(ctx, cs.client, record.Topic, record.Partition, record.LeaderEpoch, record.Offset+1, ""); commitErr != nil {
+			color.Warningf("Failed to commit skipped record: %s\n", commitErr)
+		}
+		return nil, nil
+	}
+
+	ledger, err := fetchLedger(ctx, cs.client, q.json, cs.groupID, record.Topic, record.Partition)
+	if err != nil {
+		return nil, err
+	}
+
+	attempts := attemptsFromRecord(record)
+	if ledger != nil && ledger.Offset == record.Offset {
+		attempts = ledger.Attempts + 1
+	}
+
+	metadata, err := q.json.MarshalString(attemptLedger{Offset: record.Offset, Attempts: attempts})
+	if err != nil {
+		return nil, err
+	}
+
+	if err := commitOffset(ctx, cs.client, record.Topic, record.Partition, record.LeaderEpoch, record.Offset, metadata); err != nil {
+		return nil, err
+	}
+
+	return newReservedJob(record, task, attempts, q.producer, q.topicKey, queue, cs), nil
+}
+
+func (q *Queue) releaseReserved(cs *consumerState, jobs []contractsqueue.ReservedJob) {
+	for _, job := range jobs {
+		rj, ok := job.(*ReservedJob)
+		if !ok || rj == nil || rj.record == nil {
+			continue
+		}
+		if cs.client != nil {
+			_ = commitOffset(context.Background(), cs.client, rj.record.Topic, rj.record.Partition, rj.record.LeaderEpoch, rj.record.Offset, "")
+		}
+		cs.rewindLocked(rj.record)
+		cs.releasePartition(topicPartition{topic: rj.record.Topic, partition: rj.record.Partition})
+	}
 }
 
 func (q *Queue) Close() error {
@@ -149,8 +255,12 @@ func (q *Queue) Close() error {
 
 	q.consumers.Range(func(key, value any) bool {
 		cs := value.(*consumerState)
-		cs.migrator.stop()
-		cs.client.Close()
+		if cs.migrator != nil {
+			cs.migrator.stop()
+		}
+		if cs.client != nil {
+			cs.client.Close()
+		}
 		return true
 	})
 
@@ -181,26 +291,37 @@ func (q *Queue) getOrCreateConsumer(queueName string) *consumerState {
 		return cs.(*consumerState)
 	}
 
+	cs := &consumerState{
+		groupID:  q.topicKey.GroupID(queueName),
+		pending:  make(map[topicPartition][]*kgo.Record),
+		inFlight: make(map[topicPartition]bool),
+	}
+
 	opts := make([]kgo.Opt, len(q.baseOpts))
 	copy(opts, q.baseOpts)
 	opts = append(opts,
-		kgo.ConsumerGroup(q.topicKey.GroupID(queueName)),
+		kgo.ConsumerGroup(cs.groupID),
 		kgo.ConsumeTopics(q.topicKey.Topic(queueName)),
 		kgo.DisableAutoCommit(),
 		kgo.BlockRebalanceOnPoll(),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+		kgo.OnPartitionsRevoked(func(_ context.Context, _ *kgo.Client, revoked map[string][]int32) {
+			cs.dropPartitions(revoked)
+		}),
+		kgo.OnPartitionsLost(func(_ context.Context, _ *kgo.Client, lost map[string][]int32) {
+			cs.dropPartitions(lost)
+		}),
 	)
 
 	client, err := kgo.NewClient(opts...)
 	if err != nil {
 		color.Warningf("Failed to create kafka consumer for queue [%s]: %s\n", queueName, err)
-		cs := &consumerState{}
 		q.consumers.Store(queueName, cs)
 		return cs
 	}
 
-	migrator := newDelayMigrator(q.ctx, q.producer, q.topicKey, queueName, q.baseOpts)
-	cs := &consumerState{client: client, migrator: migrator}
+	cs.client = client
+	cs.migrator = newDelayMigrator(q.ctx, q.producer, q.topicKey, queueName, q.baseOpts)
 	q.consumers.Store(queueName, cs)
 
 	return cs
@@ -219,6 +340,114 @@ func (q *Queue) sendToDLQ(ctx context.Context, record *kgo.Record, reason error)
 	if err := q.producer.ProduceSync(ctx, dlqRecord).FirstErr(); err != nil {
 		color.Warningf("Failed to send to DLQ: %s\n", err)
 	}
+}
+
+func (cs *consumerState) tryAcquire(tp topicPartition) bool {
+	cs.stateMu.Lock()
+	defer cs.stateMu.Unlock()
+
+	if cs.inFlight[tp] {
+		return false
+	}
+	cs.inFlight[tp] = true
+	cs.client.PauseFetchPartitions(map[string][]int32{tp.topic: {tp.partition}})
+	return true
+}
+
+func (cs *consumerState) releasePartition(tp topicPartition) {
+	cs.stateMu.Lock()
+	defer cs.stateMu.Unlock()
+
+	delete(cs.inFlight, tp)
+	if cs.client != nil {
+		cs.client.ResumeFetchPartitions(map[string][]int32{tp.topic: {tp.partition}})
+	}
+}
+
+func (cs *consumerState) addPending(tp topicPartition, record *kgo.Record) {
+	cs.stateMu.Lock()
+	defer cs.stateMu.Unlock()
+	cs.pending[tp] = append(cs.pending[tp], record)
+}
+
+func (cs *consumerState) nextPending() (topicPartition, *kgo.Record, bool) {
+	cs.stateMu.Lock()
+	defer cs.stateMu.Unlock()
+
+	for tp, records := range cs.pending {
+		if cs.inFlight[tp] || len(records) == 0 {
+			continue
+		}
+		return tp, records[0], true
+	}
+
+	return topicPartition{}, nil, false
+}
+
+func (cs *consumerState) removePending(tp topicPartition) {
+	cs.stateMu.Lock()
+	defer cs.stateMu.Unlock()
+
+	records := cs.pending[tp]
+	if len(records) <= 1 {
+		delete(cs.pending, tp)
+		return
+	}
+	cs.pending[tp] = records[1:]
+}
+
+func (cs *consumerState) requeue(tp topicPartition, record *kgo.Record) {
+	cs.stateMu.Lock()
+	defer cs.stateMu.Unlock()
+
+	cs.pending[tp] = append([]*kgo.Record{record}, cs.pending[tp]...)
+	delete(cs.inFlight, tp)
+	if cs.client != nil {
+		cs.client.ResumeFetchPartitions(map[string][]int32{tp.topic: {tp.partition}})
+	}
+}
+
+func (cs *consumerState) dropPartitions(partitions map[string][]int32) {
+	cs.stateMu.Lock()
+	defer cs.stateMu.Unlock()
+
+	for topic, parts := range partitions {
+		for _, partition := range parts {
+			tp := topicPartition{topic: topic, partition: partition}
+			delete(cs.pending, tp)
+			delete(cs.inFlight, tp)
+			if cs.client != nil {
+				cs.client.ResumeFetchPartitions(map[string][]int32{topic: {partition}})
+			}
+		}
+	}
+}
+
+func (cs *consumerState) rewind(record *kgo.Record) {
+	if cs == nil || cs.client == nil {
+		return
+	}
+
+	cs.pollMu.Lock()
+	defer cs.pollMu.Unlock()
+
+	cs.rewindLocked(record)
+}
+
+func (cs *consumerState) rewindLocked(record *kgo.Record) {
+	if cs == nil || cs.client == nil {
+		return
+	}
+
+	cs.stateMu.Lock()
+	delete(cs.pending, topicPartition{topic: record.Topic, partition: record.Partition})
+	cs.stateMu.Unlock()
+
+	cs.client.SetOffsets(map[string]map[int32]kgo.EpochOffset{
+		record.Topic: {
+			record.Partition: {Epoch: record.LeaderEpoch, Offset: record.Offset},
+		},
+	})
 }
 
 // TopicKey manages Kafka topic naming conventions.
