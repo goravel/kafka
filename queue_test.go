@@ -3,9 +3,11 @@ package kafka
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
+	contractsfoundation "github.com/goravel/framework/contracts/foundation"
 	contractsqueue "github.com/goravel/framework/contracts/queue"
 	"github.com/goravel/framework/errors"
 	"github.com/goravel/framework/foundation/json"
@@ -569,22 +571,7 @@ func (s *QueueTestSuite) TestBatchReceiveAndDelete() {
 func (s *QueueTestSuite) TestMultiPartitionReceive() {
 	queue := "multi-partition"
 	topic := s.queue.topicKey.Topic(queue)
-
-	admin, err := kgo.NewClient(kgo.SeedBrokers(fmt.Sprintf("%s:%d", s.docker.host, s.docker.port)))
-	s.Require().NoError(err)
-	defer admin.Close()
-
-	req := kmsg.NewPtrCreateTopicsRequest()
-	reqTopic := kmsg.NewCreateTopicsRequestTopic()
-	reqTopic.Topic = topic
-	reqTopic.NumPartitions = 2
-	reqTopic.ReplicationFactor = 1
-	req.Topics = append(req.Topics, reqTopic)
-	resp, err := req.RequestWith(s.ctx, admin)
-	s.Require().NoError(err)
-	for _, t := range resp.Topics {
-		s.Require().NoError(kerr.ErrorForCode(t.ErrorCode))
-	}
+	s.createTopic(topic, 2)
 
 	for i := 0; i < 2; i++ {
 		task := contractsqueue.Task{
@@ -635,9 +622,81 @@ func (s *QueueTestSuite) TestMultiPartitionReceive() {
 
 	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
 	defer cancel()
-	jobs, err = s.queue.Receive(ctx, queue, 2)
+	jobs, err := s.queue.Receive(ctx, queue, 2)
 	s.NoError(err)
 	s.Empty(jobs)
+}
+
+func (s *QueueTestSuite) TestReserveErrorRewindsEarlierJobs() {
+	queue := "reserve-error-rollback"
+	topic := s.queue.topicKey.Topic(queue)
+	s.createTopic(topic, 2)
+
+	uuids := []string{"reserve-error-uuid-0", "reserve-error-uuid-1"}
+	for i, uuid := range uuids {
+		task := contractsqueue.Task{
+			UUID: uuid,
+			ChainJob: contractsqueue.ChainJob{
+				Job:  &MockJob{},
+				Args: testArgs,
+			},
+		}
+		payload, err := utils.TaskToJson(task, json.New())
+		s.Require().NoError(err)
+		record := &kgo.Record{
+			Topic:     topic,
+			Partition: int32(i),
+			Key:       []byte(uuid),
+			Value:     []byte(payload),
+		}
+		s.Require().NoError(s.queue.producer.ProduceSync(s.ctx, record).FirstErr())
+	}
+
+	s.mockJobStorer.EXPECT().Get("mock").Return(&MockJob{}, nil).Times(4)
+
+	realJSON := s.queue.json
+	s.queue.json = &failingMarshalJson{json: realJSON, failFrom: 2}
+	defer func() { s.queue.json = realJSON }()
+
+	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+	jobs, err := s.queue.Receive(ctx, queue, 2)
+	cancel()
+	s.Error(err)
+	s.Empty(jobs)
+
+	s.queue.json = realJSON
+
+	seen := map[string]int{}
+	for len(seen) < 2 {
+		ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+		jobs, err = s.queue.Receive(ctx, queue, 2)
+		cancel()
+		s.Require().NoError(err)
+		s.Require().NotEmpty(jobs)
+		for _, job := range jobs {
+			seen[job.Task().UUID] = job.Attempts()
+			s.NoError(job.Delete())
+		}
+	}
+	s.Equal(map[string]int{uuids[0]: 1, uuids[1]: 1}, seen)
+}
+
+func (s *QueueTestSuite) createTopic(topic string, partitions int32) {
+	admin, err := kgo.NewClient(kgo.SeedBrokers(fmt.Sprintf("%s:%d", s.docker.host, s.docker.port)))
+	s.Require().NoError(err)
+	defer admin.Close()
+
+	req := kmsg.NewPtrCreateTopicsRequest()
+	reqTopic := kmsg.NewCreateTopicsRequestTopic()
+	reqTopic.Topic = topic
+	reqTopic.NumPartitions = partitions
+	reqTopic.ReplicationFactor = 1
+	req.Topics = append(req.Topics, reqTopic)
+	resp, err := req.RequestWith(s.ctx, admin)
+	s.Require().NoError(err)
+	for _, t := range resp.Topics {
+		s.Require().NoError(kerr.ErrorForCode(t.ErrorCode))
+	}
 }
 
 func (s *QueueTestSuite) newQueue() *Queue {
@@ -694,6 +753,36 @@ var testArgs = []contractsqueue.Arg{
 	{Type: "int", Value: 1},
 	{Type: "string", Value: "test"},
 	{Type: "[]string", Value: []string{"test", "test2"}},
+}
+
+type failingMarshalJson struct {
+	json     contractsfoundation.Json
+	mu       sync.Mutex
+	calls    int
+	failFrom int
+}
+
+func (f *failingMarshalJson) Marshal(v any) ([]byte, error) {
+	return f.json.Marshal(v)
+}
+
+func (f *failingMarshalJson) Unmarshal(b []byte, v any) error {
+	return f.json.Unmarshal(b, v)
+}
+
+func (f *failingMarshalJson) MarshalString(v any) (string, error) {
+	f.mu.Lock()
+	f.calls++
+	calls := f.calls
+	f.mu.Unlock()
+	if calls >= f.failFrom {
+		return "", fmt.Errorf("marshal failed")
+	}
+	return f.json.MarshalString(v)
+}
+
+func (f *failingMarshalJson) UnmarshalString(s string, v any) error {
+	return f.json.UnmarshalString(s, v)
 }
 
 type MockJob struct{}

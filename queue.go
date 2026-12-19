@@ -242,6 +242,9 @@ func (q *Queue) releaseReserved(cs *consumerState, jobs []contractsqueue.Reserve
 		if !ok || rj == nil || rj.record == nil {
 			continue
 		}
+		if cs.client != nil {
+			_ = commitOffset(context.Background(), cs.client, rj.record.Topic, rj.record.Partition, rj.record.LeaderEpoch, rj.record.Offset, "")
+		}
 		cs.rewindLocked(rj.record)
 		cs.releasePartition(topicPartition{topic: rj.record.Topic, partition: rj.record.Partition})
 	}
