@@ -10,7 +10,11 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-const delayHeaderKey = "X-Delay-Until"
+const (
+	delayHeaderKey = "X-Delay-Until"
+	// Values below this cutoff are legacy second-based deadlines.
+	legacySecondsCutoff = 1_000_000_000_000
+)
 
 type delayMigrator struct {
 	ctx      context.Context
@@ -152,11 +156,15 @@ func parseDelayHeader(record *kgo.Record) time.Time {
 				color.Warningf("Invalid delay header in record (offset %d): %s\n", record.Offset, err)
 				return time.Now()
 			}
-			if ts < 1_000_000_000_000 {
+			if ts < legacySecondsCutoff {
 				return time.Unix(ts, 0)
 			}
 			return time.UnixMilli(ts)
 		}
 	}
 	return time.Now()
+}
+
+func formatDelayHeader(delay time.Time) []byte {
+	return []byte(strconv.FormatInt(delay.UnixMilli(), 10))
 }

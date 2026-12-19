@@ -34,6 +34,20 @@ func TestParseDelayHeader(t *testing.T) {
 			want: legacy,
 		},
 		{
+			name: "value just below cutoff is read as seconds",
+			headers: []kgo.RecordHeader{
+				{Key: delayHeaderKey, Value: []byte("999999999999")},
+			},
+			want: time.Unix(999_999_999_999, 0),
+		},
+		{
+			name: "value at cutoff is read as milliseconds",
+			headers: []kgo.RecordHeader{
+				{Key: delayHeaderKey, Value: []byte("1000000000000")},
+			},
+			want: time.UnixMilli(1_000_000_000_000),
+		},
+		{
 			name:    "missing header returns the current time",
 			wantNow: true,
 		},
@@ -54,6 +68,31 @@ func TestParseDelayHeader(t *testing.T) {
 				return
 			}
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestFormatDelayHeader(t *testing.T) {
+	tests := []struct {
+		name  string
+		delay time.Time
+		want  string
+	}{
+		{
+			name:  "keeps sub-second milliseconds",
+			delay: time.UnixMilli(1_700_000_000_500),
+			want:  "1700000000500",
+		},
+		{
+			name:  "whole second still encodes as milliseconds",
+			delay: time.Unix(1_700_000_000, 0),
+			want:  "1700000000000",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, string(formatDelayHeader(tt.delay)))
 		})
 	}
 }
