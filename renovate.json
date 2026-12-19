@@ -20,15 +20,5 @@
     "gomodUpdateImportPaths"
   ],
   "baseBranches": ["master"],
-  "packageRules": [
-    {
-      "description": "Automerge non-major updates",
-      "matchUpdateTypes": [
-        "minor",
-        "patch"
-      ],
-      "automerge": true
-    }
-  ],
   "ignoreDeps": []
 }
