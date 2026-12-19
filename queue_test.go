@@ -498,7 +498,7 @@ func (s *QueueTestSuite) TestReleaseDelayed() {
 	s.Require().NoError(err)
 	s.Require().Len(jobs, 1)
 	s.Equal(1, jobs[0].Attempts())
-	s.NoError(jobs[0].Release(2 * time.Second))
+	s.NoError(jobs[0].Release(3 * time.Second))
 
 	ctx2, cancel2 := context.WithTimeout(s.ctx, 1*time.Second)
 	defer cancel2()
