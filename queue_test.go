@@ -357,6 +357,100 @@ func (s *QueueTestSuite) TestDeleteIsFinal() {
 	s.Empty(jobs)
 }
 
+func (s *QueueTestSuite) TestFailedDeleteKeepsRecordRedeliverable() {
+	queue := "failed-delete"
+	uuid := "failed-delete-uuid"
+	first := s.newQueue()
+	s.pushTask(first, queue, uuid)
+	s.mockJobStorer.EXPECT().Get("mock").Return(&MockJob{}, nil).Twice()
+
+	ctx1, cancel1 := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel1()
+	jobs, err := first.Receive(ctx1, queue, 1)
+	s.Require().NoError(err)
+	s.Require().Len(jobs, 1)
+	job := jobs[0]
+	s.Equal(1, job.Attempts())
+
+	s.NoError(first.Close())
+	s.Error(job.Delete())
+	s.False(job.(*ReservedJob).finished.Load())
+
+	fresh := s.newQueue()
+	defer fresh.Close()
+
+	ctx2, cancel2 := context.WithTimeout(s.ctx, 15*time.Second)
+	defer cancel2()
+	jobs, err = fresh.Receive(ctx2, queue, 1)
+	s.Require().NoError(err)
+	s.Require().Len(jobs, 1)
+	s.Equal(2, jobs[0].Attempts())
+	s.Equal(uuid, jobs[0].Task().UUID)
+	s.NoError(jobs[0].Delete())
+}
+
+func (s *QueueTestSuite) TestFailedReleaseKeepsRecordRedeliverable() {
+	queue := "failed-release"
+	uuid := "failed-release-uuid"
+	first := s.newQueue()
+	s.pushTask(first, queue, uuid)
+	s.mockJobStorer.EXPECT().Get("mock").Return(&MockJob{}, nil).Twice()
+
+	ctx1, cancel1 := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel1()
+	jobs, err := first.Receive(ctx1, queue, 1)
+	s.Require().NoError(err)
+	s.Require().Len(jobs, 1)
+	job := jobs[0]
+	s.Equal(1, job.Attempts())
+
+	s.NoError(first.Close())
+	s.Error(job.Release(0))
+	s.False(job.(*ReservedJob).finished.Load())
+
+	fresh := s.newQueue()
+	defer fresh.Close()
+
+	ctx2, cancel2 := context.WithTimeout(s.ctx, 15*time.Second)
+	defer cancel2()
+	jobs, err = fresh.Receive(ctx2, queue, 1)
+	s.Require().NoError(err)
+	s.Require().Len(jobs, 1)
+	s.Equal(2, jobs[0].Attempts())
+	s.Equal(uuid, jobs[0].Task().UUID)
+}
+
+func (s *QueueTestSuite) TestRewindClearsPending() {
+	queue := "rewind-pending"
+	first := s.newQueue()
+	for i := 0; i < 3; i++ {
+		s.pushTask(first, queue, fmt.Sprintf("rewind-pending-uuid-%d", i))
+	}
+	s.mockJobStorer.EXPECT().Get("mock").Return(&MockJob{}, nil).Once()
+
+	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel()
+	jobs, err := first.Receive(ctx, queue, 3)
+	s.Require().NoError(err)
+	s.Require().Len(jobs, 1)
+	rj := jobs[0].(*ReservedJob)
+	tp := topicPartition{topic: rj.record.Topic, partition: rj.record.Partition}
+
+	cs := rj.consumer
+	cs.stateMu.Lock()
+	pendingBefore := len(cs.pending[tp])
+	cs.stateMu.Unlock()
+	s.Require().Greater(pendingBefore, 0)
+
+	cs.rewind(rj.record)
+	cs.stateMu.Lock()
+	pendingAfter := len(cs.pending[tp])
+	cs.stateMu.Unlock()
+	s.Zero(pendingAfter)
+
+	s.NoError(first.Close())
+}
+
 func (s *QueueTestSuite) TestReleaseImmediate() {
 	queue := "release-immediate"
 	uuid := "release-immediate-uuid"

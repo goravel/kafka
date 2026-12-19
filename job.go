@@ -2,7 +2,7 @@ package kafka
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"slices"
 	"strconv"
 	"sync/atomic"
@@ -89,12 +89,14 @@ func (r *ReservedJob) Delete() error {
 		return nil
 	}
 	if r.consumer == nil || r.consumer.client == nil {
-		return fmt.Errorf("kafka consumer is not connected")
+		r.finished.Store(false)
+		return errors.New("kafka consumer is not connected")
 	}
 
 	ctx := context.Background()
 	err := commitOffset(ctx, r.consumer.client, r.record.Topic, r.record.Partition, r.record.LeaderEpoch, r.record.Offset+1, "")
 	if err != nil {
+		r.finished.Store(false)
 		r.consumer.rewind(r.record)
 	}
 	r.consumer.releasePartition(topicPartition{topic: r.record.Topic, partition: r.record.Partition})
@@ -108,6 +110,7 @@ func (r *ReservedJob) Release(delay time.Duration) error {
 	}
 
 	fail := func(err error) error {
+		r.finished.Store(false)
 		if r.consumer != nil {
 			r.consumer.rewind(r.record)
 			r.consumer.releasePartition(topicPartition{topic: r.record.Topic, partition: r.record.Partition})
@@ -116,10 +119,10 @@ func (r *ReservedJob) Release(delay time.Duration) error {
 	}
 
 	if r.consumer == nil || r.consumer.client == nil {
-		return fail(fmt.Errorf("kafka consumer is not connected"))
+		return fail(errors.New("kafka consumer is not connected"))
 	}
 	if r.producer == nil {
-		return fail(fmt.Errorf("kafka producer is not connected"))
+		return fail(errors.New("kafka producer is not connected"))
 	}
 
 	topic := r.topicKey.Topic(r.queue)

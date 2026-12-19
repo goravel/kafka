@@ -158,6 +158,7 @@ func (q *Queue) Receive(ctx context.Context, queue string, count int) ([]contrac
 		rj, err := q.reserveRecord(ctx, cs, queue, record)
 		if err != nil {
 			cs.requeue(tp, record)
+			q.releaseReserved(cs, jobs)
 			return nil, err
 		}
 		if rj == nil {
@@ -182,6 +183,7 @@ func (q *Queue) receivePending(ctx context.Context, cs *consumerState, queue str
 
 		rj, err := q.reserveRecord(ctx, cs, queue, record)
 		if err != nil {
+			q.releaseReserved(cs, jobs)
 			return nil, err
 		}
 
@@ -232,6 +234,17 @@ func (q *Queue) reserveRecord(ctx context.Context, cs *consumerState, queue stri
 	}
 
 	return newReservedJob(record, task, attempts, q.producer, q.topicKey, queue, cs), nil
+}
+
+func (q *Queue) releaseReserved(cs *consumerState, jobs []contractsqueue.ReservedJob) {
+	for _, job := range jobs {
+		rj, ok := job.(*ReservedJob)
+		if !ok || rj == nil || rj.record == nil {
+			continue
+		}
+		cs.rewindLocked(rj.record)
+		cs.releasePartition(topicPartition{topic: rj.record.Topic, partition: rj.record.Partition})
+	}
 }
 
 func (q *Queue) Close() error {
@@ -414,6 +427,18 @@ func (cs *consumerState) rewind(record *kgo.Record) {
 
 	cs.pollMu.Lock()
 	defer cs.pollMu.Unlock()
+
+	cs.rewindLocked(record)
+}
+
+func (cs *consumerState) rewindLocked(record *kgo.Record) {
+	if cs == nil || cs.client == nil {
+		return
+	}
+
+	cs.stateMu.Lock()
+	delete(cs.pending, topicPartition{topic: record.Topic, partition: record.Partition})
+	cs.stateMu.Unlock()
 
 	cs.client.SetOffsets(map[string]map[int32]kgo.EpochOffset{
 		record.Topic: {

@@ -48,24 +48,28 @@ func fetchLedger(ctx context.Context, cl *kgo.Client, json contractsfoundation.J
 				if err := kerr.ErrorForCode(rp.ErrorCode); err != nil {
 					return nil, err
 				}
-				if rp.Metadata == nil || *rp.Metadata == "" {
-					return nil, nil
-				}
-
-				var ledger attemptLedger
-				if err := json.UnmarshalString(*rp.Metadata, &ledger); err != nil {
-					return nil, nil
-				}
-				if rp.Offset != ledger.Offset || ledger.Attempts < 0 {
-					return nil, nil
-				}
-
-				return &ledger, nil
+				return parseLedger(rp.Metadata, rp.Offset, json), nil
 			}
 		}
 	}
 
 	return nil, nil
+}
+
+func parseLedger(metadata *string, offset int64, json contractsfoundation.Json) *attemptLedger {
+	if metadata == nil || *metadata == "" {
+		return nil
+	}
+
+	var ledger attemptLedger
+	if err := json.UnmarshalString(*metadata, &ledger); err != nil {
+		return nil
+	}
+	if offset != ledger.Offset || ledger.Attempts < 0 {
+		return nil
+	}
+
+	return &ledger
 }
 
 func commitOffset(ctx context.Context, cl *kgo.Client, topic string, partition int32, leaderEpoch int32, offset int64, metadata string) error {
