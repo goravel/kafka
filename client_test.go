@@ -33,6 +33,7 @@ func (s *ClientTestSuite) SetupSuite() {
 
 func (s *ClientTestSuite) TearDownSuite() {
 	s.NoError(s.docker.Shutdown())
+	producers.Clear()
 }
 
 func (s *ClientTestSuite) SetupTest() {

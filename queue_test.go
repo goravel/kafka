@@ -39,6 +39,8 @@ func TestQueueTestSuite(t *testing.T) {
 }
 
 func (s *QueueTestSuite) SetupSuite() {
+	producers.Clear()
+
 	mockConfig := mocksconfig.NewConfig(s.T())
 	docker := initDocker(mockConfig)
 
@@ -321,7 +323,7 @@ func (s *QueueTestSuite) TestCrashRedeliveryIncrementsAttempts() {
 	s.NoError(first.Close())
 
 	fresh := s.newQueue()
-	defer fresh.Close()
+	defer func() { s.NoError(fresh.Close()) }()
 
 	ctx2, cancel2 := context.WithTimeout(s.ctx, 15*time.Second)
 	defer cancel2()
@@ -350,7 +352,7 @@ func (s *QueueTestSuite) TestDeleteIsFinal() {
 	s.NoError(first.Close())
 
 	fresh := s.newQueue()
-	defer fresh.Close()
+	defer func() { s.NoError(fresh.Close()) }()
 
 	ctx2, cancel2 := context.WithTimeout(s.ctx, 3*time.Second)
 	defer cancel2()
@@ -379,7 +381,7 @@ func (s *QueueTestSuite) TestFailedDeleteKeepsRecordRedeliverable() {
 	s.False(job.(*ReservedJob).finished.Load())
 
 	fresh := s.newQueue()
-	defer fresh.Close()
+	defer func() { s.NoError(fresh.Close()) }()
 
 	ctx2, cancel2 := context.WithTimeout(s.ctx, 15*time.Second)
 	defer cancel2()
@@ -411,7 +413,7 @@ func (s *QueueTestSuite) TestFailedReleaseKeepsRecordRedeliverable() {
 	s.False(job.(*ReservedJob).finished.Load())
 
 	fresh := s.newQueue()
-	defer fresh.Close()
+	defer func() { s.NoError(fresh.Close()) }()
 
 	ctx2, cancel2 := context.WithTimeout(s.ctx, 15*time.Second)
 	defer cancel2()
