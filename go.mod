@@ -3,7 +3,7 @@ module github.com/goravel/kafka
 go 1.26.0
 
 require (
-	github.com/goravel/framework v1.18.1-0.20261216080656-c04aa0fac677
+	github.com/goravel/framework v1.18.1-0.20261219033943-3aaed50b8ab7
 	github.com/stretchr/testify v1.12.1
 	github.com/twmb/franz-go v1.22.4
 	github.com/twmb/franz-go/pkg/kmsg v1.15.2
