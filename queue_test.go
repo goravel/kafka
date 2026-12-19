@@ -11,9 +11,13 @@ import (
 	"github.com/goravel/framework/foundation/json"
 	mocksconfig "github.com/goravel/framework/mocks/config"
 	mocksqueue "github.com/goravel/framework/mocks/queue"
+	"github.com/goravel/framework/queue/utils"
 	"github.com/goravel/framework/support/env"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
+	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
 type QueueTestSuite struct {
@@ -238,15 +242,13 @@ func (s *QueueTestSuite) TestReceive() {
 
 		s.mockJobStorer.EXPECT().Get("mock").Return(&MockJob{}, nil).Times(3)
 
-		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
-		defer cancel()
-
-		jobs, err := s.queue.Receive(ctx, queue, 5)
-		s.NoError(err)
-		s.Len(jobs, 3)
-
-		for _, job := range jobs {
-			s.NoError(job.Delete())
+		for i := 0; i < 3; i++ {
+			ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+			jobs, err := s.queue.Receive(ctx, queue, 5)
+			cancel()
+			s.NoError(err)
+			s.Require().Len(jobs, 1)
+			s.NoError(jobs[0].Delete())
 		}
 	})
 }
@@ -283,6 +285,294 @@ func (s *QueueTestSuite) TestReceiveCommitPreventsRedelivery() {
 	jobs2, err := s.queue.Receive(ctx2, queue, 1)
 	s.NoError(err)
 	s.Empty(jobs2)
+}
+
+func (s *QueueTestSuite) TestFirstDeliveryAttempts() {
+	queue := "first-delivery-attempts"
+	uuid := "first-delivery-uuid"
+	s.pushTask(s.queue, queue, uuid)
+	s.mockJobStorer.EXPECT().Get("mock").Return(&MockJob{}, nil).Once()
+
+	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel()
+	jobs, err := s.queue.Receive(ctx, queue, 1)
+	s.Require().NoError(err)
+	s.Require().Len(jobs, 1)
+	s.Equal(1, jobs[0].Attempts())
+	s.Equal(uuid, jobs[0].Task().UUID)
+	s.NoError(jobs[0].Delete())
+}
+
+func (s *QueueTestSuite) TestCrashRedeliveryIncrementsAttempts() {
+	queue := "crash-redelivery"
+	uuid := "crash-redelivery-uuid"
+	first := s.newQueue()
+	s.pushTask(first, queue, uuid)
+	s.mockJobStorer.EXPECT().Get("mock").Return(&MockJob{}, nil).Twice()
+
+	ctx1, cancel1 := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel1()
+	jobs, err := first.Receive(ctx1, queue, 1)
+	s.Require().NoError(err)
+	s.Require().Len(jobs, 1)
+	s.Equal(1, jobs[0].Attempts())
+	s.NoError(first.Close())
+
+	fresh := s.newQueue()
+	defer fresh.Close()
+
+	ctx2, cancel2 := context.WithTimeout(s.ctx, 15*time.Second)
+	defer cancel2()
+	jobs, err = fresh.Receive(ctx2, queue, 1)
+	s.Require().NoError(err)
+	s.Require().Len(jobs, 1)
+	s.Equal(2, jobs[0].Attempts())
+	s.Equal(uuid, jobs[0].Task().UUID)
+	s.NoError(jobs[0].Delete())
+}
+
+func (s *QueueTestSuite) TestDeleteIsFinal() {
+	queue := "delete-final"
+	uuid := "delete-final-uuid"
+	first := s.newQueue()
+	s.pushTask(first, queue, uuid)
+	s.mockJobStorer.EXPECT().Get("mock").Return(&MockJob{}, nil).Once()
+
+	ctx1, cancel1 := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel1()
+	jobs, err := first.Receive(ctx1, queue, 1)
+	s.Require().NoError(err)
+	s.Require().Len(jobs, 1)
+	s.Equal(1, jobs[0].Attempts())
+	s.NoError(jobs[0].Delete())
+	s.NoError(first.Close())
+
+	fresh := s.newQueue()
+	defer fresh.Close()
+
+	ctx2, cancel2 := context.WithTimeout(s.ctx, 3*time.Second)
+	defer cancel2()
+	jobs, err = fresh.Receive(ctx2, queue, 1)
+	s.NoError(err)
+	s.Empty(jobs)
+}
+
+func (s *QueueTestSuite) TestReleaseImmediate() {
+	queue := "release-immediate"
+	uuid := "release-immediate-uuid"
+	s.pushTask(s.queue, queue, uuid)
+	s.mockJobStorer.EXPECT().Get("mock").Return(&MockJob{}, nil).Twice()
+
+	ctx1, cancel1 := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel1()
+	jobs, err := s.queue.Receive(ctx1, queue, 1)
+	s.Require().NoError(err)
+	s.Require().Len(jobs, 1)
+	s.Equal(1, jobs[0].Attempts())
+	s.Equal(uuid, jobs[0].Task().UUID)
+	s.NoError(jobs[0].Release(0))
+
+	ctx2, cancel2 := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel2()
+	jobs, err = s.queue.Receive(ctx2, queue, 1)
+	s.Require().NoError(err)
+	s.Require().Len(jobs, 1)
+	s.Equal(2, jobs[0].Attempts())
+	s.Equal(uuid, jobs[0].Task().UUID)
+	s.NoError(jobs[0].Delete())
+
+	ctx3, cancel3 := context.WithTimeout(s.ctx, 2*time.Second)
+	defer cancel3()
+	jobs, err = s.queue.Receive(ctx3, queue, 1)
+	s.NoError(err)
+	s.Empty(jobs)
+}
+
+func (s *QueueTestSuite) TestReleaseDelayed() {
+	queue := "release-delayed"
+	uuid := "release-delayed-uuid"
+	s.pushTask(s.queue, queue, uuid)
+	s.mockJobStorer.EXPECT().Get("mock").Return(&MockJob{}, nil).Twice()
+
+	ctx1, cancel1 := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel1()
+	jobs, err := s.queue.Receive(ctx1, queue, 1)
+	s.Require().NoError(err)
+	s.Require().Len(jobs, 1)
+	s.Equal(1, jobs[0].Attempts())
+	s.NoError(jobs[0].Release(2 * time.Second))
+
+	ctx2, cancel2 := context.WithTimeout(s.ctx, 1*time.Second)
+	defer cancel2()
+	jobs, err = s.queue.Receive(ctx2, queue, 1)
+	s.NoError(err)
+	s.Empty(jobs)
+
+	var retry contractsqueue.ReservedJob
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		wait := time.Until(deadline)
+		if wait > time.Second {
+			wait = time.Second
+		}
+		pollCtx, pollCancel := context.WithTimeout(s.ctx, wait)
+		jobs, err = s.queue.Receive(pollCtx, queue, 1)
+		pollCancel()
+		s.NoError(err)
+		if len(jobs) > 0 {
+			retry = jobs[0]
+			break
+		}
+	}
+	s.Require().NotNil(retry)
+	s.Equal(2, retry.Attempts())
+	s.Equal(uuid, retry.Task().UUID)
+	s.NoError(retry.Delete())
+}
+
+func (s *QueueTestSuite) TestBatchReceiveAndDelete() {
+	queue := "batch-receive"
+	for i := 0; i < 3; i++ {
+		s.pushTask(s.queue, queue, fmt.Sprintf("batch-receive-uuid-%d", i))
+	}
+	s.mockJobStorer.EXPECT().Get("mock").Return(&MockJob{}, nil).Times(3)
+
+	ctx1, cancel1 := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel1()
+	jobs, err := s.queue.Receive(ctx1, queue, 3)
+	s.Require().NoError(err)
+	s.Require().Len(jobs, 1)
+	s.Equal(1, jobs[0].Attempts())
+	firstJob := jobs[0]
+	seen := map[string]bool{firstJob.Task().UUID: true}
+
+	ctx2, cancel2 := context.WithTimeout(s.ctx, 1*time.Second)
+	defer cancel2()
+	jobs, err = s.queue.Receive(ctx2, queue, 1)
+	s.NoError(err)
+	s.Empty(jobs)
+
+	s.NoError(firstJob.Delete())
+
+	for len(seen) < 3 {
+		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+		jobs, err := s.queue.Receive(ctx, queue, 1)
+		cancel()
+		s.Require().NoError(err)
+		s.Require().Len(jobs, 1)
+		s.Equal(1, jobs[0].Attempts())
+		seen[jobs[0].Task().UUID] = true
+		s.NoError(jobs[0].Delete())
+	}
+
+	ctx3, cancel3 := context.WithTimeout(s.ctx, 2*time.Second)
+	defer cancel3()
+	jobs, err = s.queue.Receive(ctx3, queue, 1)
+	s.NoError(err)
+	s.Empty(jobs)
+}
+
+func (s *QueueTestSuite) TestMultiPartitionReceive() {
+	queue := "multi-partition"
+	topic := s.queue.topicKey.Topic(queue)
+
+	admin, err := kgo.NewClient(kgo.SeedBrokers(fmt.Sprintf("%s:%d", s.docker.host, s.docker.port)))
+	s.Require().NoError(err)
+	defer admin.Close()
+
+	req := kmsg.NewPtrCreateTopicsRequest()
+	reqTopic := kmsg.NewCreateTopicsRequestTopic()
+	reqTopic.Topic = topic
+	reqTopic.NumPartitions = 2
+	reqTopic.ReplicationFactor = 1
+	req.Topics = append(req.Topics, reqTopic)
+	resp, err := req.RequestWith(s.ctx, admin)
+	s.Require().NoError(err)
+	for _, t := range resp.Topics {
+		s.Require().NoError(kerr.ErrorForCode(t.ErrorCode))
+	}
+
+	for i := 0; i < 2; i++ {
+		task := contractsqueue.Task{
+			UUID: fmt.Sprintf("multi-partition-uuid-%d", i),
+			ChainJob: contractsqueue.ChainJob{
+				Job:  &MockJob{},
+				Args: testArgs,
+			},
+		}
+		payload, err := utils.TaskToJson(task, json.New())
+		s.Require().NoError(err)
+		record := &kgo.Record{
+			Topic:     topic,
+			Partition: int32(i),
+			Key:       []byte(task.UUID),
+			Value:     []byte(payload),
+		}
+		s.Require().NoError(s.queue.producer.ProduceSync(s.ctx, record).FirstErr())
+	}
+
+	s.mockJobStorer.EXPECT().Get("mock").Return(&MockJob{}, nil).Times(2)
+
+	var jobs []contractsqueue.ReservedJob
+	deadline := time.Now().Add(15 * time.Second)
+	for len(jobs) < 2 && time.Now().Before(deadline) {
+		wait := time.Until(deadline)
+		if wait > 2*time.Second {
+			wait = 2 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, wait)
+		received, err := s.queue.Receive(ctx, queue, 2)
+		cancel()
+		s.Require().NoError(err)
+		jobs = append(jobs, received...)
+	}
+	s.Require().Len(jobs, 2)
+
+	partitions := map[int32]bool{}
+	for _, job := range jobs {
+		s.Equal(1, job.Attempts())
+		partitions[job.(*ReservedJob).record.Partition] = true
+	}
+	s.Len(partitions, 2)
+
+	for _, job := range jobs {
+		s.NoError(job.Delete())
+	}
+
+	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
+	defer cancel()
+	jobs, err = s.queue.Receive(ctx, queue, 2)
+	s.NoError(err)
+	s.Empty(jobs)
+}
+
+func (s *QueueTestSuite) newQueue() *Queue {
+	producers.Clear()
+
+	mockConfig := mocksconfig.NewConfig(s.T())
+	mockConfig.EXPECT().GetString(fmt.Sprintf("queue.connections.%s.connection", testConnection), "default").Return(testConnection).Once()
+	mockGetProducer(mockConfig, s.docker)
+	mockBuildBaseOpts(mockConfig, testConnection, fmt.Sprintf("%s:%d", s.docker.host, s.docker.port), "")
+	mockConfig.EXPECT().GetString("app.name", "goravel").Return("test").Once()
+
+	mockQueue := mocksqueue.NewQueue(s.T())
+	mockQueue.EXPECT().JobStorer().Return(s.mockJobStorer).Once()
+
+	queue, err := NewQueue(s.ctx, mockConfig, mockQueue, json.New(), testConnection)
+	s.Require().NoError(err)
+
+	return queue
+}
+
+func (s *QueueTestSuite) pushTask(target *Queue, queue, uuid string) {
+	task := contractsqueue.Task{
+		UUID: uuid,
+		ChainJob: contractsqueue.ChainJob{
+			Job:  &MockJob{},
+			Args: testArgs,
+		},
+	}
+	s.Require().NoError(target.Push(task, queue))
 }
 
 func TestTopicKey(t *testing.T) {

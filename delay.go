@@ -129,9 +129,10 @@ func (m *delayMigrator) consumeLoop() {
 
 func (m *delayMigrator) forward(topic string, record *kgo.Record) error {
 	r := &kgo.Record{
-		Topic: topic,
-		Key:   record.Key,
-		Value: record.Value,
+		Topic:   topic,
+		Key:     record.Key,
+		Value:   record.Value,
+		Headers: copyHeaders(record.Headers, delayHeaderKey),
 	}
 	return m.producer.ProduceSync(m.ctx, r).FirstErr()
 }
