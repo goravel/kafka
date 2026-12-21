@@ -26,7 +26,7 @@ func TestParseDelayHeader(t *testing.T) {
 			want: deadline,
 		},
 		{
-			name: "value below old cutoff is read as milliseconds",
+			name: "small value is read as milliseconds",
 			headers: []kgo.RecordHeader{
 				{Key: delayHeaderKey, Value: []byte("1700000000")},
 			},
