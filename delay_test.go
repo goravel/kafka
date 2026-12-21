@@ -11,7 +11,6 @@ import (
 
 func TestParseDelayHeader(t *testing.T) {
 	deadline := time.UnixMilli(1_700_000_000_500)
-	legacy := time.Unix(1_700_000_000, 0)
 
 	tests := []struct {
 		name    string
@@ -27,25 +26,11 @@ func TestParseDelayHeader(t *testing.T) {
 			want: deadline,
 		},
 		{
-			name: "second-sized value is read as legacy seconds",
+			name: "value below old cutoff is read as milliseconds",
 			headers: []kgo.RecordHeader{
-				{Key: delayHeaderKey, Value: []byte(strconv.FormatInt(legacy.Unix(), 10))},
+				{Key: delayHeaderKey, Value: []byte("1700000000")},
 			},
-			want: legacy,
-		},
-		{
-			name: "value just below cutoff is read as seconds",
-			headers: []kgo.RecordHeader{
-				{Key: delayHeaderKey, Value: []byte("999999999999")},
-			},
-			want: time.Unix(999_999_999_999, 0),
-		},
-		{
-			name: "value at cutoff is read as milliseconds",
-			headers: []kgo.RecordHeader{
-				{Key: delayHeaderKey, Value: []byte("1000000000000")},
-			},
-			want: time.UnixMilli(1_000_000_000_000),
+			want: time.UnixMilli(1700000000),
 		},
 		{
 			name:    "missing header returns the current time",
