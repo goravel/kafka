@@ -5,8 +5,8 @@ go 1.26.0
 require (
 	github.com/goravel/framework v1.19.0
 	github.com/stretchr/testify v1.12.1
-	github.com/twmb/franz-go v1.22.4
-	github.com/twmb/franz-go/pkg/kmsg v1.15.2
+	github.com/twmb/franz-go v1.22.5
+	github.com/twmb/franz-go/pkg/kmsg v1.15.3
 )
 
 require (
